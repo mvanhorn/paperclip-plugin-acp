@@ -374,8 +374,10 @@ describe("spawnAgent", () => {
       {
         sessionId: "s-acp-toolcall",
         type: "tool_call",
+        toolCallId: "call-1",
         toolName: "Read file",
         toolInput: JSON.stringify({ path: "/tmp/x", line: 1 }),
+        toolStatus: "in_progress",
       },
     ]);
   });
@@ -413,13 +415,15 @@ describe("spawnAgent", () => {
       {
         sessionId: "s-acp-toolresult",
         type: "tool_result",
+        toolCallId: "call-1",
         toolName: "read_file",
         toolOutput: JSON.stringify({ content: "file contents" }),
+        toolStatus: "completed",
       },
     ]);
   });
 
-  it("ignores progress-only ACP tool_call_update messages", async () => {
+  it("ignores progress-only ACP tool_call_update messages and does not increment outputsReceived", async () => {
     const child = createFakeChild();
     mockGetAgent.mockReturnValue(makeAgent("gemini"));
     mockSpawn.mockReturnValue(child);
@@ -446,9 +450,73 @@ describe("spawnAgent", () => {
     );
 
     expect(events).toHaveLength(0);
+    expect(
+      ctx.metrics._writes.filter(
+        (w: { name: string }) => w.name === METRIC_NAMES.outputsReceived,
+      ),
+    ).toHaveLength(0);
   });
 
-  it("ignores unsupported ACP structured updates", async () => {
+  it("surfaces terminal status-only ACP tool_call_update messages (completed/failed)", async () => {
+    const child = createFakeChild();
+    mockGetAgent.mockReturnValue(makeAgent("gemini"));
+    mockSpawn.mockReturnValue(child);
+    const session = makeSession({ sessionId: "s-acp-tool-terminal" });
+    const events: AcpOutputEvent[] = [];
+
+    await spawnAgent(ctx, session, (e) => events.push(e));
+
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          method: "session/update",
+          params: {
+            sessionId: "s-acp-tool-terminal",
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call-done",
+              title: "Delete temp file",
+              status: "completed",
+            },
+          },
+        }) +
+          "\n" +
+          JSON.stringify({
+            method: "session/update",
+            params: {
+              sessionId: "s-acp-tool-terminal",
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "call-fail",
+                name: "run_tests",
+                status: "failed",
+              },
+            },
+          }) +
+          "\n",
+      ),
+    );
+
+    expect(events).toEqual([
+      {
+        sessionId: "s-acp-tool-terminal",
+        type: "tool_result",
+        toolCallId: "call-done",
+        toolName: "Delete temp file",
+        toolStatus: "completed",
+      },
+      {
+        sessionId: "s-acp-tool-terminal",
+        type: "tool_result",
+        toolCallId: "call-fail",
+        toolName: "run_tests",
+        toolStatus: "failed",
+      },
+    ]);
+  });
+
+  it("surfaces ACP plan updates as dedicated plan events", async () => {
     const child = createFakeChild();
     mockGetAgent.mockReturnValue(makeAgent("gemini"));
     mockSpawn.mockReturnValue(child);
@@ -472,6 +540,10 @@ describe("spawnAgent", () => {
                   priority: "high",
                   status: "pending",
                 },
+                {
+                  content: "Run test suite",
+                  status: "in_progress",
+                },
               ],
             },
           },
@@ -479,7 +551,179 @@ describe("spawnAgent", () => {
       ),
     );
 
+    expect(events).toEqual([
+      {
+        sessionId: "s-acp-plan",
+        type: "plan",
+        planEntries: [
+          {
+            content: "Inspect the repository",
+            priority: "high",
+            status: "pending",
+          },
+          {
+            content: "Run test suite",
+            status: "in_progress",
+          },
+        ],
+      },
+    ]);
+    expect(
+      ctx.metrics._writes.filter(
+        (w: { name: string }) => w.name === METRIC_NAMES.outputsReceived,
+      ),
+    ).toHaveLength(1);
+
+    // An explicit empty plan clears earlier steps for subscribers, while an array
+    // containing only invalid entries is still ignored.
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "remote-1",
+            update: {
+              sessionUpdate: "plan",
+              entries: [],
+            },
+          },
+        }) + "\n",
+      ),
+    );
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "remote-1",
+            update: {
+              sessionUpdate: "plan",
+              entries: [{ content: 123 }],
+            },
+          },
+        }) + "\n",
+      ),
+    );
+
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({
+      sessionId: "s-acp-plan",
+      type: "plan",
+      planEntries: [],
+    });
+  });
+
+  it("logs and skips non-text ACP agent_message_chunk content blocks", async () => {
+    const child = createFakeChild();
+    mockGetAgent.mockReturnValue(makeAgent("gemini"));
+    mockSpawn.mockReturnValue(child);
+    const debugSpy = vi.spyOn(ctx.logger, "debug");
+    const session = makeSession({ sessionId: "s-acp-nontext" });
+    const events: AcpOutputEvent[] = [];
+
+    await spawnAgent(ctx, session, (e) => events.push(e));
+
+    for (const blockType of ["image", "audio", "resource_link", "resource"]) {
+      child.stdout.emit(
+        "data",
+        Buffer.from(
+          JSON.stringify({
+            method: "session/update",
+            params: {
+              sessionId: "s-acp-nontext",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: blockType, data: "..." },
+              },
+            },
+          }) + "\n",
+        ),
+      );
+    }
+
     expect(events).toHaveLength(0);
+    expect(debugSpy).toHaveBeenCalledTimes(4);
+    expect(debugSpy).toHaveBeenCalledWith(
+      "Skipping non-text ACP content block",
+      expect.objectContaining({ sessionId: "s-acp-nontext", contentType: "image" }),
+    );
+    expect(
+      ctx.metrics._writes.filter(
+        (w: { name: string }) => w.name === METRIC_NAMES.outputsReceived,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("ignores unsupported ACP structured updates without incrementing outputsReceived", async () => {
+    const child = createFakeChild();
+    mockGetAgent.mockReturnValue(makeAgent("gemini"));
+    mockSpawn.mockReturnValue(child);
+    const session = makeSession({ sessionId: "s-acp-unknown" });
+    const events: AcpOutputEvent[] = [];
+
+    await spawnAgent(ctx, session, (e) => events.push(e));
+
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          method: "session/update",
+          params: {
+            sessionId: "s-acp-unknown",
+            update: {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [],
+            },
+          },
+        }) + "\n",
+      ),
+    );
+
+    expect(events).toHaveLength(0);
+    expect(
+      ctx.metrics._writes.filter(
+        (w: { name: string }) => w.name === METRIC_NAMES.outputsReceived,
+      ),
+    ).toHaveLength(0);
+  });
+
+  it("prefers structured params.update over flat params.type when both are present", async () => {
+    const child = createFakeChild();
+    mockGetAgent.mockReturnValue(makeAgent("gemini"));
+    mockSpawn.mockReturnValue(child);
+    const session = makeSession({ sessionId: "s-acp-precedence" });
+    const events: AcpOutputEvent[] = [];
+
+    await spawnAgent(ctx, session, (e) => events.push(e));
+
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          method: "session/update",
+          params: {
+            type: "text",
+            text: "flat-fallback",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "structured-wins" },
+            },
+          },
+        }) + "\n",
+      ),
+    );
+
+    expect(events).toEqual([
+      {
+        sessionId: "s-acp-precedence",
+        type: "text",
+        text: "structured-wins",
+      },
+    ]);
   });
 
   it("does not expose ACP agent_thought_chunk as text", async () => {
