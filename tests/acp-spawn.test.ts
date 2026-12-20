@@ -573,6 +573,48 @@ describe("spawnAgent", () => {
         (w: { name: string }) => w.name === METRIC_NAMES.outputsReceived,
       ),
     ).toHaveLength(1);
+
+    // An explicit empty plan clears earlier steps for subscribers, while an array
+    // containing only invalid entries is still ignored.
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "remote-1",
+            update: {
+              sessionUpdate: "plan",
+              entries: [],
+            },
+          },
+        }) + "\n",
+      ),
+    );
+    child.stdout.emit(
+      "data",
+      Buffer.from(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: "remote-1",
+            update: {
+              sessionUpdate: "plan",
+              entries: [{ content: 123 }],
+            },
+          },
+        }) + "\n",
+      ),
+    );
+
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({
+      sessionId: "s-acp-plan",
+      type: "plan",
+      planEntries: [],
+    });
   });
 
   it("logs and skips non-text ACP agent_message_chunk content blocks", async () => {

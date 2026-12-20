@@ -278,7 +278,7 @@ function handleAgentMessage(
         }
       } else if (updateType === "plan" && Array.isArray(update.entries)) {
         const planEntries = parsePlanEntries(update.entries);
-        if (planEntries.length > 0) {
+        if (update.entries.length === 0 || planEntries.length > 0) {
           emitOutput({
             sessionId,
             type: "plan",
