@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { PluginContext } from "@paperclipai/plugin-sdk";
 import { getAgent } from "./agents.js";
 import { updateSession } from "./session-manager.js";
-import type { AcpSession, AcpOutputEvent } from "./types.js";
+import type { AcpSession, AcpOutputEvent, AcpPlanEntry } from "./types.js";
 import { METRIC_NAMES } from "./constants.js";
 
 const activeProcesses = new Map<string, ChildProcess>();
@@ -211,75 +211,113 @@ function handleAgentMessage(
     const params = msg.params;
     if (!isRecord(params)) return;
 
+    let emitted = false;
+    const emitOutput = (event: AcpOutputEvent): void => {
+      emitted = true;
+      onOutput(event);
+    };
+
     const update = params.update;
     if (isRecord(update)) {
       const updateType = update.sessionUpdate;
 
-      if (
-        updateType === "agent_message_chunk" &&
-        isRecord(update.content) &&
-        update.content.type === "text" &&
-        typeof update.content.text === "string"
-      ) {
-        onOutput({
-          sessionId,
-          type: "text",
-          text: update.content.text,
-        });
+      if (updateType === "agent_message_chunk" && isRecord(update.content)) {
+        if (
+          update.content.type === "text" &&
+          typeof update.content.text === "string"
+        ) {
+          emitOutput({
+            sessionId,
+            type: "text",
+            text: update.content.text,
+          });
+        } else if (typeof update.content.type === "string") {
+          ctx.logger.debug("Skipping non-text ACP content block", {
+            sessionId,
+            contentType: update.content.type,
+          });
+        }
       } else if (updateType === "tool_call") {
-        onOutput({
+        const toolCallId = getToolCallId(update);
+        const toolStatus = getToolStatus(update);
+        emitOutput({
           sessionId,
           type: "tool_call",
+          ...(toolCallId ? { toolCallId } : {}),
           toolName: getToolName(update),
           toolInput: serializeAcpValue(update.rawInput),
+          ...(toolStatus ? { toolStatus } : {}),
         });
       } else if (updateType === "tool_call_update") {
         const hasRawOutput =
           Object.prototype.hasOwnProperty.call(update, "rawOutput") &&
           update.rawOutput !== undefined;
-        const hasContent = Array.isArray(update.content) && update.content.length > 0;
+        const hasContent =
+          Array.isArray(update.content) && update.content.length > 0;
+        const toolStatus = getToolStatus(update);
+        const isTerminalStatus =
+          toolStatus === "completed" || toolStatus === "failed";
 
-        if (hasRawOutput || hasContent) {
+        if (hasRawOutput || hasContent || isTerminalStatus) {
           const toolOutput = hasRawOutput
             ? serializeAcpValue(update.rawOutput)
-            : JSON.stringify(update.content);
-          if (toolOutput !== undefined) {
-            onOutput({
+            : hasContent
+              ? JSON.stringify(update.content)
+              : undefined;
+          if (toolOutput !== undefined || isTerminalStatus) {
+            const toolCallId = getToolCallId(update);
+            emitOutput({
               sessionId,
               type: "tool_result",
+              ...(toolCallId ? { toolCallId } : {}),
               toolName: getToolName(update),
-              toolOutput,
+              ...(toolOutput !== undefined ? { toolOutput } : {}),
+              ...(toolStatus ? { toolStatus } : {}),
             });
           }
+        }
+      } else if (updateType === "plan" && Array.isArray(update.entries)) {
+        const planEntries = parsePlanEntries(update.entries);
+        if (planEntries.length > 0) {
+          emitOutput({
+            sessionId,
+            type: "plan",
+            planEntries,
+          });
         }
       }
     } else {
       const updateType = params.type as string | undefined;
+      const toolCallId = getToolCallId(params);
 
       if (updateType === "text") {
-        onOutput({
+        emitOutput({
           sessionId,
           type: "text",
           text: params.text as string,
         });
       } else if (updateType === "tool_call") {
-        onOutput({
+        emitOutput({
           sessionId,
           type: "tool_call",
+          ...(toolCallId ? { toolCallId } : {}),
           toolName: params.name as string,
           toolInput: JSON.stringify(params.input),
         });
       } else if (updateType === "tool_result") {
-        onOutput({
+        emitOutput({
           sessionId,
           type: "tool_result",
+          ...(toolCallId ? { toolCallId } : {}),
           toolName: params.name as string,
           toolOutput: params.output as string,
         });
       }
     }
 
-    ctx.metrics.write(METRIC_NAMES.outputsReceived, 1).catch(() => {});
+    if (emitted) {
+      ctx.metrics.write(METRIC_NAMES.outputsReceived, 1).catch(() => {});
+    }
     return;
   }
 
@@ -301,6 +339,31 @@ function getToolName(update: Record<string, unknown>): string | undefined {
   if (typeof update.name === "string") return update.name;
   if (typeof update.title === "string") return update.title;
   return undefined;
+}
+
+function getToolCallId(update: Record<string, unknown>): string | undefined {
+  return typeof update.toolCallId === "string" && update.toolCallId.length > 0
+    ? update.toolCallId
+    : undefined;
+}
+
+function getToolStatus(update: Record<string, unknown>): string | undefined {
+  return typeof update.status === "string" && update.status.length > 0
+    ? update.status
+    : undefined;
+}
+
+function parsePlanEntries(rawEntries: unknown[]): AcpPlanEntry[] {
+  const entries: AcpPlanEntry[] = [];
+  for (const item of rawEntries) {
+    if (!isRecord(item) || typeof item.content !== "string") continue;
+    entries.push({
+      content: item.content,
+      ...(typeof item.priority === "string" ? { priority: item.priority } : {}),
+      ...(typeof item.status === "string" ? { status: item.status } : {}),
+    });
+  }
+  return entries;
 }
 
 function serializeAcpValue(value: unknown): string | undefined {

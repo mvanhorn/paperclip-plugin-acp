@@ -68,6 +68,7 @@ describe("type exports compile correctly", () => {
     expectTypeOf<"text">().toMatchTypeOf<OutputType>();
     expectTypeOf<"tool_call">().toMatchTypeOf<OutputType>();
     expectTypeOf<"tool_result">().toMatchTypeOf<OutputType>();
+    expectTypeOf<"plan">().toMatchTypeOf<OutputType>();
     expectTypeOf<"error">().toMatchTypeOf<OutputType>();
     expectTypeOf<"done">().toMatchTypeOf<OutputType>();
   });

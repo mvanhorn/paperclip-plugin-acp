@@ -72,13 +72,22 @@ export type AcpPromptRequest = {
   attachments?: Array<{ name: string; content: string; mimeType: string }>;
 };
 
+export type AcpPlanEntry = {
+  content: string;
+  priority?: string;
+  status?: string;
+};
+
 export type AcpOutputEvent = {
   sessionId: string;
-  type: "text" | "tool_call" | "tool_result" | "error" | "done";
+  type: "text" | "tool_call" | "tool_result" | "plan" | "error" | "done";
   text?: string;
+  toolCallId?: string;
   toolName?: string;
   toolInput?: string;
   toolOutput?: string;
+  toolStatus?: string;
+  planEntries?: AcpPlanEntry[];
   error?: string;
 };
 
